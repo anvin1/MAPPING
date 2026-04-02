@@ -1,0 +1,1117 @@
+"""
+PC Receiver - Real-time Pose + Full 3D AI Mapping on Capture
+PERSISTENT MAP MODE – Detections accumulate across captures using 3D IoU merge
++ OrientAnything V2 always on + Cargo snapped to floor + 2D YOLO overlay
++ Map survives restarts via JSON persistence
+
+HIGH-QUALITY VISUALIZATION (exactly as in the reference script you provided):
+  • Per-object 3-panel comparison (BEFORE red / AFTER green / OrientAny crop + 3D axis)
+  • Full-frame BEFORE / AFTER side-by-side comparison
+  • Clean matplotlib 3D axis overlay on OrientAnything crops
+  • Depth jet map
+  • All saved as images ONLY (no JSON files) in timestamped folders
+"""
+
+import sys
+import os
+import json
+import socket
+import struct
+import time
+import warnings
+import threading
+import queue
+from pathlib import Path
+# ── Path Setup ───────────────────────────────────────────────
+script_dir = Path(__file__).resolve().parent
+project_root = script_dir.parent
+sys.path.insert(0, str(project_root))
+sys.path.insert(0, str(project_root / 'detect_anything'))
+sys.path.insert(0, str(project_root / 'detect_anything' / 'modeling'))
+sys.path.append(os.path.join(os.getcwd(), 'detect_anything'))
+sys.path.insert(0, 'Orient_Anything_V2')
+# ── Imports ──────────────────────────────────────────────────
+import cv2
+import numpy as np
+import yaml
+import torch
+import torch.nn.functional as F
+import matplotlib as mpl
+mpl.use('Agg')
+import matplotlib.pyplot as plt
+from box import Box
+from scipy.spatial.transform import Rotation
+from segment_anything.utils.transforms import ResizeLongestSide
+from ultralytics import YOLO
+from huggingface_hub import hf_hub_download
+from PIL import Image, ImageTk
+import io
+# ── PyTorch Fix ──────────────────────────────────────────────
+_original_torch_load = torch.load
+def _safe_torch_load(*args, **kwargs):
+    kwargs.setdefault('weights_only', False)
+    return _original_torch_load(*args, **kwargs)
+torch.load = _safe_torch_load
+warnings.filterwarnings("ignore", category=FutureWarning)
+# ── Local AI Imports ─────────────────────────────────────────
+from train_utils import decode_bboxes_virtual_to_real
+from wrap_model import WrapModel
+from vision_tower import VGGT_OriAny_Ref
+# Mock distributed
+torch.distributed.is_available = lambda: False
+torch.distributed.is_initialized = lambda: False
+torch.distributed.get_world_size = lambda group=None: 1
+torch.distributed.get_rank = lambda group=None: 0
+import tkinter as tk
+from tkinter import scrolledtext, font as tkfont, messagebox
+import select
+
+# ── Configuration ────────────────────────────────────────────
+JETSON_IP = "100.95.128.92"
+PORT = 5555
+UNITY_JSON_PATH = Path(r"C:\online_map_output\world_3d_map.json")
+UNITY_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
+PERSISTENT_MAP_PATH = Path(r"C:\online_map_output\persistent_map.json")
+CAPTURE_RESULTS_DIR = Path(r"C:\online_map_output\capture_results")
+CAPTURE_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+
+CAM_K = np.array([[521.557983, 0.000000, 637.881958],
+                  [0.000000, 521.557983, 358.013702],
+                  [0.000000, 0.000000, 1.000000]], dtype=np.float32)
+YOLO_WEIGHTS = r'D:\An\3dmap_yolo\yolov8m.pt'
+CONFIG_FILE = "./detect_anything/configs/demo.yaml"
+DETANY_CKPT = None
+CONF_THRESHOLD = 0.2
+OA_DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
+EULER_SEQUENCE = 'yxz'
+FLIP_AZIMUTH = True
+SWAP_XZ_AXES = True
+FLOOR_MARGIN = 5.0
+FLOOR_THICKNESS = 0.01
+CROSS_CAPTURE_IOU_THRESHOLD = 0.7
+
+# ── Global AI Models ─────────────────────────────────────────
+yolo_model = None
+sam_model = None
+cfg = None
+OA_MODEL = None
+
+# ══════════════════════════════════════════════════════════════
+# PERSISTENT MAP
+# ══════════════════════════════════════════════════════════════
+class PersistentMap:
+    def __init__(self, path: Path):
+        self.path = path
+        self.boxes: list[dict] = []
+        self._next_id: int = 1
+        self._lock = threading.Lock()
+        self._load()
+
+    def _load(self):
+        if self.path.exists():
+            try:
+                with open(self.path, 'r') as f:
+                    data = json.load(f)
+                raw = data.get("boxes", [])
+                max_id = 0
+                for b in raw:
+                    rot = b.get("rotation_world", [])
+                    if isinstance(rot, list) and len(rot) == 3 and isinstance(rot[0], list):
+                        rot = [v for row in rot for v in row]
+                    b["rotation_world"] = rot
+                    b.setdefault("capture_count", 1)
+                    b.setdefault("id", 0)
+                    max_id = max(max_id, b["id"])
+                self.boxes = raw
+                self._next_id = max_id + 1
+                print(f"[PersistentMap] Loaded {len(self.boxes)} boxes from {self.path}")
+            except Exception as e:
+                print(f"[PersistentMap] Could not load {self.path}: {e} — starting fresh")
+                self.boxes = []
+                self._next_id = 1
+        else:
+            print(f"[PersistentMap] No existing map at {self.path} — starting fresh")
+
+    def _to_serializable(self, obj):
+        """Recursively convert NumPy arrays / tensors to Python native types"""
+        if isinstance(obj, np.ndarray):
+            return obj.tolist()
+        if isinstance(obj, torch.Tensor):
+            return obj.detach().cpu().tolist()
+        if isinstance(obj, list):
+            return [self._to_serializable(item) for item in obj]
+        if isinstance(obj, dict):
+            return {k: self._to_serializable(v) for k, v in obj.items()}
+        return obj
+
+    def save(self):
+        with self._lock:
+            tmp = self.path.with_suffix('.tmp')
+            try:
+                serializable_boxes = [self._to_serializable(box) for box in self.boxes]
+                with open(tmp, 'w') as f:
+                    json.dump({"boxes": serializable_boxes}, f, indent=2)
+                tmp.replace(self.path)
+            except Exception as e:
+                print(f"[PersistentMap] Save error: {e}")
+
+    def merge_new_detections(self, new_boxes: list[dict]) -> int:
+        with self._lock:
+            added = 0
+            for nb in new_boxes:
+                matched_idx = self._find_match(nb)
+                if matched_idx is not None:
+                    self._fuse_into(matched_idx, nb)
+                else:
+                    nb = dict(nb)
+                    nb["capture_count"] = 1
+                    nb["id"] = self._next_id
+                    self._next_id += 1
+                    self.boxes.append(nb)
+                    added += 1
+            return added
+
+    def _find_match(self, new_box: dict) -> int | None:
+        best_iou = CROSS_CAPTURE_IOU_THRESHOLD
+        best_idx = None
+        for i, existing in enumerate(self.boxes):
+            iou = compute_3d_iou(existing, new_box)
+            if iou > best_iou:
+                best_iou = iou
+                best_idx = i
+        return best_idx
+
+    def _fuse_into(self, idx: int, new_box: dict):
+        ex = self.boxes[idx]
+        w_ex = ex.get("score", 1.0) * ex.get("capture_count", 1)
+        w_nb = new_box.get("score", 1.0)
+        w_total = w_ex + w_nb
+        c_ex = np.array(ex["center_world"])
+        c_nb = np.array(new_box["center_world"])
+        ex["center_world"] = ((c_ex * w_ex + c_nb * w_nb) / w_total).tolist()
+        d_ex = np.array(ex["dimensions"])
+        d_nb = np.array(new_box["dimensions"])
+        ex["dimensions"] = ((d_ex * w_ex + d_nb * w_nb) / w_total).tolist()
+        if new_box.get("score", 0.0) > ex.get("score", 0.0):
+            ex["rotation_world"] = new_box["rotation_world"]
+        ex["score"] = max(ex.get("score", 0.0), new_box.get("score", 0.0))
+        ex["capture_count"] = ex.get("capture_count", 1) + 1
+
+    def get_boxes(self) -> list[dict]:
+        with self._lock:
+            return list(self.boxes)
+
+    def count(self) -> int:
+        with self._lock:
+            return len(self.boxes)
+
+    def clear(self):
+        with self._lock:
+            self.boxes = []
+            self._next_id = 1
+        self.save()
+        print("[PersistentMap] Map cleared.")
+
+persistent_map: PersistentMap = None
+# ══════════════════════════════════════════════════════════════
+# GEOMETRY & VISUALIZATION HELPERS (exactly from reference)
+# ══════════════════════════════════════════════════════════════
+def crop_hw(img):
+    if img.dim() == 4: img = img.squeeze(0)
+    h, w = img.shape[1:3]
+    nh = (h // 14) * 14; nw = (w // 14) * 14
+    sh = h // 2 - nh // 2; sw = w // 2 - nw // 2
+    return img[:, sh:sh + nh, sw:sw + nw].unsqueeze(0)
+
+def preprocess_sam(x, cfg):
+    mean = torch.Tensor(cfg.dataset.pixel_mean).view(-1, 1, 1)
+    std = torch.Tensor(cfg.dataset.pixel_std).view(-1, 1, 1)
+    x = (x - mean) / std
+    h, w = x.shape[-2:]
+    return F.pad(x, (0, cfg.model.pad - w, 0, cfg.model.pad - h))
+
+def preprocess_dino(x):
+    x = x / 255.
+    mean = torch.tensor([0.485, 0.456, 0.406]).view(-1, 1, 1)
+    std = torch.tensor([0.229, 0.224, 0.225]).view(-1, 1, 1)
+    return (x - mean) / std
+
+def rotation_6d_to_matrix(d6):
+    a1, a2 = d6[..., :3], d6[..., 3:]
+    b1 = F.normalize(a1, dim=-1)
+    b2 = a2 - (b1 * a2).sum(-1, keepdim=True) * b1
+    b2 = F.normalize(b2, dim=-1)
+    b3 = torch.cross(b1, b2, dim=-1)
+    return torch.stack((b1, b2, b3), dim=-2)
+
+def get_rotation_matrix(rotation):
+    rotation = np.array(rotation)
+    if rotation.ndim == 2 and rotation.shape == (3, 3): return rotation
+    if rotation.ndim == 1 and rotation.size == 9: return rotation.reshape(3, 3)
+    if rotation.ndim == 1 and rotation.size == 6:
+        rot = rotation.reshape(2, 3)
+        b1 = rot[0] / np.linalg.norm(rot[0])
+        b3 = np.cross(b1, rot[1]); b3 /= np.linalg.norm(b3)
+        b2 = np.cross(b3, b1)
+        return np.vstack((b1, b2, b3))
+    raise ValueError(f"Unknown rotation shape: {rotation.shape}")
+
+def validate_bbox(bbox, W, H):
+    x1, y1, x2, y2 = bbox
+    return 0 <= x1 < x2 <= W and 0 <= y1 < y2 <= H
+
+def project_3d_box(center_cam, dims, rot_cam, K):
+    hd = dims / 2
+    corners_local = np.array([
+        [sx * hd[0], sy * hd[1], sz * hd[2]]
+        for sx in [-1, 1] for sy in [-1, 1] for sz in [-1, 1]
+    ], dtype=np.float32)
+    corners_cam = (rot_cam @ corners_local.T).T + center_cam
+    pts2d = []
+    for c in corners_cam:
+        if c[2] <= 0:
+            pts2d.append(None)
+            continue
+        u = K[0, 0] * c[0] / c[2] + K[0, 2]
+        v = K[1, 1] * c[1] / c[2] + K[1, 2]
+        pts2d.append((int(round(u)), int(round(v))))
+    return pts2d
+
+def draw_3d_box_on_image(img, pts2d, color=(0, 255, 0), thickness=2):
+    edges = [(0,1),(1,3),(3,2),(2,0),(4,5),(5,7),(7,6),(6,4),(0,4),(1,5),(2,6),(3,7)]
+    for a, b in edges:
+        if pts2d[a] is not None and pts2d[b] is not None:
+            cv2.line(img, pts2d[a], pts2d[b], color, thickness)
+
+def render_3D_axis(azimuth, polar):
+    fig = plt.figure(figsize=(4, 4))
+    ax = fig.add_subplot(111, projection='3d')
+    ax.set_xlim([-1, 1]); ax.set_ylim([-1, 1]); ax.set_zlim([-1, 1])
+    ax.quiver(0, 0, 0, 1, 0, 0, color='r', linewidth=3)
+    ax.quiver(0, 0, 0, 0, 1, 0, color='g', linewidth=3)
+    ax.quiver(0, 0, 0, 0, 0, 1, color='b', linewidth=3)
+    ax.view_init(elev=polar, azim=azimuth)
+    ax.dist = 5
+    plt.axis('off')
+    buf = io.BytesIO()
+    plt.savefig(buf, format='png', transparent=True, bbox_inches='tight', pad_inches=0)
+    plt.close(fig)
+    buf.seek(0)
+    return Image.open(buf)
+
+def get_orient_result(crop_bgr):
+    from utils.app_utils import inf_single_case
+    try:
+        if crop_bgr is None or crop_bgr.size == 0:
+            return None, None, None, None, None
+        crop_rgb = Image.fromarray(cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB))
+        ans = inf_single_case(OA_MODEL, crop_rgb, None)
+        azimuth = ans['ref_az_pred'].item()
+        polar = ans['ref_el_pred'].item()
+        rotation = ans['ref_ro_pred'].item()
+        conf = ans.get('ref_conf', 1.0)
+        vis = np.array(crop_rgb)
+        if conf > 0.5:
+            axis_img = render_3D_axis(azimuth, polar)
+            axis_img = axis_img.resize(crop_rgb.size, Image.LANCZOS).convert('RGBA')
+            vis = np.array(Image.alpha_composite(crop_rgb.convert('RGBA'), axis_img))
+        vis = cv2.cvtColor(vis, cv2.COLOR_RGB2BGR)
+        return azimuth, polar, rotation, conf, vis
+    except Exception as e:
+        print(f"OrientAnything error: {e}")
+        return None, None, None, None, None
+
+def refine_pose(rot_mat_np, azimuth, polar, rotation_angle):
+    def snap(a, thr=10.):
+        a %= 360; cards = [0, 90, 180, 270]
+        dists = [min(abs(a - c), 360 - abs(a - c)) for c in cards]
+        return cards[dists.index(min(dists))] if min(dists) <= thr else a
+    az_s = snap(azimuth)
+    az_f = (az_s + 180) % 360 if FLIP_AZIMUTH else az_s
+    eu = Rotation.from_matrix(rot_mat_np).as_euler(EULER_SEQUENCE, degrees=True)
+    refined = Rotation.from_euler(EULER_SEQUENCE, [az_f, eu[1], eu[2]], degrees=True).as_matrix()
+    if SWAP_XZ_AXES:
+        refined[:, [0, 2]] = refined[:, [2, 0]]
+        refined[:, 2] *= -1
+    return refined, {"azimuth_final": round(float(az_f), 2)}
+
+# ══════════════════════════════════════════════════════════════
+# EXACT 3D OBB IoU + Median Depth + Floor + Snap (unchanged)
+# ══════════════════════════════════════════════════════════════
+def _sat_overlap_1d(proj1: np.ndarray, proj2: np.ndarray) -> float:
+    return float(min(proj1.max(), proj2.max()) - max(proj1.min(), proj2.min()))
+
+def _obb2d_intersection_area(c1_xz, axes1, half1, c2_xz, axes2, half2) -> float:
+    candidate_axes = np.vstack([axes1, axes2])
+    def corners_2d(c, axes, half):
+        s = np.array([[-1, -1], [-1, 1], [1, -1], [1, 1]], dtype=float)
+        return c + (s[:, 0:1] * half[0] * axes[0]) + (s[:, 1:2] * half[1] * axes[1])
+    corners1 = corners_2d(c1_xz, axes1, half1)
+    corners2 = corners_2d(c2_xz, axes2, half2)
+    for ax in candidate_axes:
+        norm = np.linalg.norm(ax)
+        if norm < 1e-9: continue
+        ax = ax / norm
+        p1 = corners1 @ ax
+        p2 = corners2 @ ax
+        if _sat_overlap_1d(p1, p2) <= 0: return 0.0
+    overlaps = []
+    for ax in axes1:
+        p1 = corners1 @ ax
+        p2 = corners2 @ ax
+        overlaps.append(max(0.0, _sat_overlap_1d(p1, p2)))
+    return float(overlaps[0] * overlaps[1])
+
+def compute_3d_iou(box1: dict, box2: dict) -> float:
+    c1 = np.array(box1['center_world'], dtype=float)
+    d1 = np.array(box1['dimensions'], dtype=float)
+    r1 = np.array(box1['rotation_world'], dtype=float).reshape(3, 3)
+    c2 = np.array(box2['center_world'], dtype=float)
+    d2 = np.array(box2['dimensions'], dtype=float)
+    r2 = np.array(box2['rotation_world'], dtype=float).reshape(3, 3)
+    max_reach = (np.linalg.norm(d1) + np.linalg.norm(d2)) / 2
+    if np.linalg.norm(c1 - c2) > max_reach:
+        return 0.0
+    y1_up = r1[:, 1]
+    y1_half = d1[1] / 2 * abs(y1_up[1])
+    y1_min = c1[1] - y1_half
+    y1_max = c1[1] + y1_half
+    y2_up = r2[:, 1]
+    y2_half = d2[1] / 2 * abs(y2_up[1])
+    y2_min = c2[1] - y2_half
+    y2_max = c2[1] + y2_half
+    h_inter = max(0.0, min(y1_max, y2_max) - max(y1_min, y2_min))
+    if h_inter <= 0: return 0.0
+    def xz_axes_and_half(rot, dims):
+        ax0 = rot[[0, 2], 0]
+        ax1 = rot[[0, 2], 2]
+        n0 = np.linalg.norm(ax0); ax0 = ax0 / n0 if n0 > 1e-9 else np.array([1., 0.])
+        n1 = np.linalg.norm(ax1); ax1 = ax1 / n1 if n1 > 1e-9 else np.array([0., 1.])
+        return np.stack([ax0, ax1]), np.array([dims[0] / 2, dims[2] / 2])
+    axes1, half1 = xz_axes_and_half(r1, d1)
+    axes2, half2 = xz_axes_and_half(r2, d2)
+    c1_xz = c1[[0, 2]]
+    c2_xz = c2[[0, 2]]
+    footprint_inter = _obb2d_intersection_area(c1_xz, axes1, half1, c2_xz, axes2, half2)
+    if footprint_inter <= 0: return 0.0
+    inter_vol = footprint_inter * h_inter
+    vol1 = float(np.prod(d1))
+    vol2 = float(np.prod(d2))
+    union_vol = vol1 + vol2 - inter_vol
+    return float(inter_vol / union_vol) if union_vol > 1e-9 else 0.0
+
+def merge_overlapping_boxes(world_boxes, iou_threshold=0.7):
+    if len(world_boxes) <= 1: return world_boxes
+    sorted_boxes = sorted(world_boxes, key=lambda x: x.get('score', 0.0), reverse=True)
+    merged = []
+    while sorted_boxes:
+        current = sorted_boxes.pop(0)
+        to_merge = []
+        i = 0
+        while i < len(sorted_boxes):
+            if compute_3d_iou(current, sorted_boxes[i]) > iou_threshold:
+                to_merge.append(sorted_boxes.pop(i))
+            else:
+                i += 1
+        if to_merge:
+            all_boxes = [current] + to_merge
+            centers = np.mean([np.array(b['center_world']) for b in all_boxes], axis=0)
+            dims = np.mean([np.array(b['dimensions']) for b in all_boxes], axis=0)
+            best = max(all_boxes, key=lambda x: x.get('score', 0.0))
+            current = {
+                "center_world":    centers.tolist(),
+                "dimensions":      dims.tolist(),
+                "rotation_world":  best["rotation_world"],
+                "score":           max(b.get('score', 0.0) for b in all_boxes),
+                # ── preserve all per-detection fields from the best-scoring box ──
+                "yolo_bbox":       best.get("yolo_bbox"),
+                "center_cam":      best.get("center_cam"),
+                "rot_cam":         best.get("rot_cam"),
+                "rot_cam_raw":     best.get("rot_cam_raw"),
+                "az":              best.get("az"),
+                "el":              best.get("el"),
+                "ro":              best.get("ro"),
+                "conf":            best.get("conf"),
+                "oa_vis":          best.get("oa_vis"),
+            }
+        merged.append(current)
+    return merged
+def build_floor_info(world_boxes):
+    if not world_boxes: return None
+    all_corners, bottom_ys, y_normals = [], [], []
+    for box in world_boxes:
+        c = np.array(box['center_world'])
+        d = np.array(box['dimensions'])
+        rot = np.array(box['rotation_world']).reshape(3, 3)
+        hd = d / 2
+        cl = np.array([[sx*hd[0], sy*hd[1], sz*hd[2]] for sx in [-1,1] for sy in [-1,1] for sz in [-1,1]])
+        cw = (rot @ cl.T).T + c
+        all_corners.append(cw)
+        bottom_ys.append(np.max(cw[:, 1]))
+        y_normals.append(rot[:, 1])
+    all_pts = np.vstack(all_corners)
+    floor_y = np.max(bottom_ys) + 0.005
+    avg_up = np.mean(y_normals, axis=0)
+    avg_up /= np.linalg.norm(avg_up)
+    pts_xz = all_pts[:, [0, 2]]
+    mean_xz = np.mean(pts_xz, axis=0)
+    cov = np.cov((pts_xz - mean_xz).T)
+    _, eigvecs = np.linalg.eig(cov)
+    pdir = eigvecs[:, 0]
+    pdir = np.array([-pdir[1], pdir[0]])
+    rot_2d = np.array([[pdir[0], pdir[1]], [-pdir[1], pdir[0]]])
+    aligned = (pts_xz - mean_xz) @ rot_2d.T
+    mn, mx = np.min(aligned, axis=0), np.max(aligned, axis=0)
+    center_xz = mean_xz + ((mn + mx) / 2 @ rot_2d)
+    floor_center = np.array([center_xz[0], floor_y, center_xz[1]])
+    floor_dims = np.array([mx[0]-mn[0]+FLOOR_MARGIN, FLOOR_THICKNESS, mx[1]-mn[1]+FLOOR_MARGIN])
+    p3d = np.array([pdir[0], 0.0, pdir[1]])
+    p3d = p3d - np.dot(p3d, avg_up) * avg_up
+    p3d = p3d / np.linalg.norm(p3d) if np.linalg.norm(p3d) > 1e-6 else np.array([1.,0.,0.])
+    z3d = np.cross(p3d, avg_up); z3d /= np.linalg.norm(z3d)
+    floor_rot = np.stack([p3d, avg_up, z3d], axis=0).T
+    floor_rot = floor_rot @ np.array([[0,0,1],[0,1,0],[-1,0,0]])
+    return {
+        "category": "floor",
+        "score": 1.0,
+        "center_world": floor_center.tolist(),
+        "dimensions": floor_dims.tolist(),
+        "pose1": floor_rot[:,0].tolist(),
+        "pose2": floor_rot[:,1].tolist(),
+        "pose3": floor_rot[:,2].tolist(),
+        "color": [200, 200, 200],
+        "id": 9999
+    }
+
+def snap_to_floor(world_boxes, floor_up):
+    snapped = []
+    for box in world_boxes:
+        R = np.array(box["rotation_world"]).reshape(3, 3)
+        right = np.cross(floor_up, R[:, 2])
+        right /= np.linalg.norm(right)
+        forward = np.cross(right, floor_up)
+        new_R = np.stack([right, floor_up, forward], axis=1)
+        box = dict(box)
+        box["rotation_world"] = new_R.flatten().tolist()
+        snapped.append(box)
+    return snapped
+
+# ══════════════════════════════════════════════════════════════
+# HIGH-QUALITY VISUALIZATION (exactly from reference)
+# ══════════════════════════════════════════════════════════════
+def make_detection_vis(rgb_bgr, K,
+                       yolo_bbox,
+                       center_cam, dims,
+                       rot_cam_before, rot_cam_after,
+                       orient_vis_bgr,
+                       det_idx, frame_idx,
+                       azimuth_raw, azimuth_final, score):
+    panel_a = rgb_bgr.copy()
+    x1, y1, x2, y2 = map(int, yolo_bbox)
+    cv2.rectangle(panel_a, (x1, y1), (x2, y2), (0, 0, 255), 3)
+    pts_before = project_3d_box(center_cam, dims, rot_cam_before, K)
+    draw_3d_box_on_image(panel_a, pts_before, color=(0, 0, 255), thickness=2)
+    cv2.putText(panel_a, f"BEFORE az_raw={azimuth_raw:.1f}",
+                (x1, max(y1 - 10, 30)), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 0, 255), 2)
+
+    panel_b = rgb_bgr.copy()
+    cv2.rectangle(panel_b, (x1, y1), (x2, y2), (0, 255, 0), 3)
+    pts_after = project_3d_box(center_cam, dims, rot_cam_after, K)
+    draw_3d_box_on_image(panel_b, pts_after, color=(0, 255, 0), thickness=2)
+    cv2.putText(panel_b, f"AFTER az={azimuth_final:.1f} s={score:.3f}",
+                (x1, max(y1 - 10, 30)), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 255, 0), 2)
+
+    if orient_vis_bgr is not None and orient_vis_bgr.size > 0:
+        panel_c = cv2.resize(orient_vis_bgr, (rgb_bgr.shape[1], rgb_bgr.shape[0]))
+    else:
+        panel_c = np.zeros_like(rgb_bgr)
+        cv2.putText(panel_c, "OrientAny N/A",
+                    (rgb_bgr.shape[1]//4, rgb_bgr.shape[0]//2),
+                    cv2.FONT_HERSHEY_SIMPLEX, 3, (255, 255, 255), 4)
+
+    target_h = 540
+    def rh(img):
+        s = target_h / img.shape[0]
+        return cv2.resize(img, (int(img.shape[1] * s), target_h))
+    row = np.hstack([rh(panel_a), rh(panel_b), rh(panel_c)])
+    hdr = np.zeros((60, row.shape[1], 3), dtype=np.uint8)
+    cv2.putText(hdr,
+                f"Frame {frame_idx} Det {det_idx} | "
+                f"dims(w={dims[0]:.2f} h={dims[1]:.2f} l={dims[2]:.2f}) "
+                f"center_cam({center_cam[0]:.2f},{center_cam[1]:.2f},{center_cam[2]:.2f})",
+                (10, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2)
+    return np.vstack([hdr, row])
+
+def make_frame_comparison_vis(rgb_bgr, K, detections_list, frame_idx):
+    if not detections_list:
+        return None
+    before = rgb_bgr.copy()
+    for det in detections_list:
+        x1, y1, x2, y2 = map(int, det['yolo_bbox'])
+        cv2.rectangle(before, (x1, y1), (x2, y2), (0, 0, 255), 3)
+        pts = project_3d_box(det['center_cam'], det['dims'], det['rot_before'], K)
+        draw_3d_box_on_image(before, pts, color=(0, 0, 255), thickness=2)
+        cv2.putText(before, f"{det['score']:.2f}", (x1 + 8, y1 - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
+    after = rgb_bgr.copy()
+    for det in detections_list:
+        x1, y1, x2, y2 = map(int, det['yolo_bbox'])
+        cv2.rectangle(after, (x1, y1), (x2, y2), (0, 255, 0), 3)
+        pts = project_3d_box(det['center_cam'], det['dims'], det['rot_after'], K)
+        draw_3d_box_on_image(after, pts, color=(0, 255, 0), thickness=3)
+        cv2.putText(after, f"{det['score']:.2f}", (x1 + 8, y1 - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 0), 2)
+    combined = np.hstack([before, after])
+    header = np.zeros((75, combined.shape[1], 3), dtype=np.uint8)
+    cv2.putText(header,
+                f"Frame {frame_idx:06d} — LEFT: Raw DetAny3D (Before) | RIGHT: Refined Orient-Anything (After)",
+                (25, 52), cv2.FONT_HERSHEY_SIMPLEX, 1.05, (255, 255, 255), 2)
+    return np.vstack([header, combined])
+
+# ══════════════════════════════════════════════════════════════
+# CORE 3D DETECTION PIPELINE
+# ══════════════════════════════════════════════════════════════
+def detect_3d_online(rgb_bgr, K, bboxes_orig, depth_m):
+    results = []
+    orient_results = []
+    n = len(bboxes_orig)
+    if n == 0: return results, orient_results
+    H, W = rgb_bgr.shape[:2]; pf = 0.01
+    enlarged = []; valid_idx = []
+    for i, bbox in enumerate(bboxes_orig):
+        if not validate_bbox(bbox, W, H): continue
+        x1, y1, x2, y2 = bbox.astype(float)
+        pw = (x2 - x1) * pf; ph = (y2 - y1) * pf
+        e = [int(max(0, x1 - pw)), int(max(0, y1 - ph)), int(min(W, x2 + pw)), int(min(H, y2 + ph))]
+        if validate_bbox(e, W, H):
+            enlarged.append(e); valid_idx.append(i)
+    if not enlarged: return results, orient_results
+    raw_rgb = cv2.cvtColor(rgb_bgr, cv2.COLOR_BGR2RGB).copy()
+    orig_size = raw_rgb.shape[:2]
+    img_t = torch.from_numpy(raw_rgb).permute(2, 0, 1).float().unsqueeze(0)
+    st = ResizeLongestSide(cfg.model.pad)
+    img_t = crop_hw(st.apply_image_torch(img_t))
+    pad_size = tuple(img_t.shape[2:])
+    img_sam = preprocess_sam(img_t, cfg).to('cuda:0')
+    img_dino = preprocess_dino(img_t).to('cuda:0')
+    vpad = ((pad_size[0] // cfg.model.image_encoder.patch_size,
+             pad_size[1] // cfg.model.image_encoder.patch_size)
+            if cfg.model.vit_pad_mask else (cfg.model.pad // cfg.model.image_encoder.patch_size,) * 2)
+    bbox_t = st.apply_boxes_torch(torch.tensor(enlarged, dtype=torch.float32), orig_size).to(torch.int).to('cuda:0')
+    gt_K = torch.from_numpy(K).float().unsqueeze(0).to('cuda:0')
+    depth_t = torch.from_numpy(depth_m).float().to('cuda:0') if depth_m is not None else None
+    input_dict = {
+        "images": img_sam, "vit_pad_size": torch.tensor(vpad).to('cuda:0').unsqueeze(0),
+        "images_shape": torch.Tensor(pad_size).to('cuda:0').unsqueeze(0),
+        "image_for_dino": img_dino, "boxes_coords": bbox_t,
+        "text": f"The intrinsic of camera is fx {K[0,0]:.2f} fy {K[1,1]:.2f} cx {K[0,2]:.2f} cy {K[1,2]:.2f}",
+        "gt_intrinsic": gt_K,
+    }
+    ret = sam_model(input_dict)
+    pred_K = ret.get('gt_intrinsic', ret['pred_K'])
+    enl_t = torch.tensor([[float(v) for v in b] for b in enlarged], dtype=torch.float32).to('cuda:0')
+    _, bboxes_3d_dec = decode_bboxes_virtual_to_real(ret, cfg, gt_K, pred_K, depth_map=None, raw_img_size=orig_size, enlarged_bboxes=enl_t)
+    if len(bboxes_3d_dec) == 0: return results, orient_results
+    rot_mat = rotation_6d_to_matrix(ret['pred_pose_6d'])
+    ious = ret.get('pred_box_ious', None)
+    for i in range(len(bboxes_3d_dec)):
+        orig_i = valid_idx[i] if i < len(valid_idx) else None
+        if orig_i is None: continue
+        try:
+            x, y, z, w, h, l = bboxes_3d_dec[i].detach().cpu().numpy()[:6]
+            rot_raw = rot_mat[i].detach().cpu().numpy()
+            score = (ious[i][torch.argmax(ious[i])].item() if ious is not None else 1.0)
+            if score < CONF_THRESHOLD: continue
+            bx1, by1, bx2, by2 = bboxes_orig[orig_i].astype(float)
+            pr = 0.1
+            crop = rgb_bgr[max(0, int(by1 - pr*(by2-by1))):min(H, int(by2 + pr*(by2-by1))),
+                           max(0, int(bx1 - pr*(bx2-bx1))):min(W, int(bx2 + pr*(bx2-bx1)))]
+            az, po, ro, conf, oa_vis = get_orient_result(crop)
+            rot_ref, orient_meta = refine_pose(rot_raw, az, po, ro)
+            results.append({
+                'center_cam': np.array([x, y, z], dtype=np.float32),
+                'dims': np.array([w, h, l], dtype=np.float32),
+                'rot_cam': rot_ref,
+                'rot_cam_raw': rot_raw,
+                'score': float(score),
+                'yolo_bbox': bboxes_orig[orig_i],
+                'az': az, 'el': po, 'ro': ro, 'conf': conf,
+                'oa_vis': oa_vis
+            })
+            orient_results.append({
+                "yolo_index": int(orig_i),
+                "bbox": bboxes_orig[orig_i].tolist(),
+                "azimuth": float(az) if az is not None else None,
+                "elevation": float(po) if po is not None else None,
+                "roll": float(ro) if ro is not None else None,
+                "confidence": float(conf) if conf is not None else None,
+                **orient_meta
+            })
+        except Exception as e:
+            print(f"Det {i} error: {e}")
+    return results, orient_results
+def run_3d_detection(rgb_bgr, depth_m, pose_dict):
+    if yolo_model is None or sam_model is None:
+        print("ERROR: AI Models not loaded yet!")
+        return [], rgb_bgr.copy(), []
+
+    t_start = time.time()
+    print("->[AI] Starting YOLO...")
+    yolo_res = yolo_model.predict(rgb_bgr, conf=CONF_THRESHOLD, verbose=False)[0]
+    bboxes = yolo_res.boxes.xyxy.cpu().numpy()
+    annotated_rgb = rgb_bgr.copy()
+
+    if len(bboxes) > 0:
+        for box in yolo_res.boxes:
+            x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+            conf = float(box.conf[0])
+            cls_id = int(box.cls[0])
+            label = f"{yolo_res.names[cls_id]} {conf:.2f}"
+            cv2.rectangle(annotated_rgb, (x1, y1), (x2, y2), (0, 255, 0), 3)
+            cv2.putText(annotated_rgb, label, (x1, y1 - 10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+
+    if len(bboxes) == 0:
+        print("->[AI] No YOLO detections.")
+        return [], annotated_rgb, []
+
+    print(f"->[AI] YOLO found {len(bboxes)} boxes. Running DetAny3D...")
+    raw_dets, orient_results = detect_3d_online(rgb_bgr, CAM_K, bboxes, depth_m)
+
+    if not raw_dets:
+        print("->[AI] DetAny3D rejected all boxes.")
+        return [], annotated_rgb, orient_results
+
+    # ── Camera-to-World Pose (unchanged) ─────────────────────────────
+    t_mm = np.array(pose_dict.get("t") or pose_dict.get("translation_mm"), dtype=np.float64)
+    q = np.array(pose_dict.get("q") or pose_dict.get("quaternion"), dtype=np.float64)
+    T_world = np.eye(4)
+    T_world[:3, :3] = Rotation.from_quat(q).as_matrix()
+    T_world[:3, 3] = t_mm / 1000.0
+
+    world_boxes = []
+    for det in raw_dets:
+        # === CHANGED: Use DetAny3D's predicted camera-space center directly ===
+        cam_pt = np.array(det['center_cam'], dtype=np.float32)   # [x, y, z] from DetAny3D
+
+        # Transform to world coordinates using the received camera pose
+        center_world = (T_world @ np.append(cam_pt, 1.0))[:3]
+
+        world_boxes.append({
+            "center_world": center_world.tolist(),
+            "dimensions": det['dims'].tolist(),
+            "rotation_world": (T_world[:3, :3] @ get_rotation_matrix(det['rot_cam'])).flatten().tolist(),
+            "score": det['score'],
+            "yolo_bbox": det['yolo_bbox'].tolist(),
+            "center_cam": cam_pt.tolist(),                     # ← now exactly DetAny3D's xyz
+            "rot_cam": det['rot_cam'].tolist(),
+            "rot_cam_raw": det['rot_cam_raw'].tolist(),
+            "az": det.get('az'),
+            "el": det.get('el'),
+            "ro": det.get('ro'),
+            "conf": det.get('conf'),
+            "oa_vis": det.get('oa_vis')
+        })
+
+    print(f"->[AI] Per-frame pipeline done in {time.time()-t_start:.2f}s. Got {len(world_boxes)} candidate boxes.")
+    return world_boxes, annotated_rgb, orient_results
+# ══════════════════════════════════════════════════════════════
+# UNITY JSON WRITER
+# ══════════════════════════════════════════════════════════════
+def write_unity_json(all_boxes: list[dict]):
+    unity_data = {"detections": []}
+    for obj in all_boxes:
+        rot_mat = np.array(obj["rotation_world"]).reshape(3, 3)
+        unity_data["detections"].append({
+            "category": "object",
+            "score": obj["score"],
+            "center_world": obj["center_world"],
+            "dimensions": obj["dimensions"],
+            "pose1": rot_mat[0].tolist(),
+            "pose2": rot_mat[1].tolist(),
+            "pose3": rot_mat[2].tolist(),
+            "color": [255, 255, 255],
+            "id": obj["id"],
+            "capture_count": obj.get("capture_count", 1)
+        })
+    floor = build_floor_info(all_boxes)
+    if floor:
+        unity_data["detections"].append(floor)
+    with open(UNITY_JSON_PATH, 'w') as f:
+        json.dump(unity_data, f, indent=2)
+
+# ══════════════════════════════════════════════════════════════
+# BACKGROUND RECEIVER THREAD
+# ══════════════════════════════════════════════════════════════
+def receiver_thread(sock, message_queue):
+    while True:
+        try:
+            readable, _, _ = select.select([sock], [], [], 0.05)
+            if readable:
+                header = sock.recv(5)
+                if not header or len(header) < 5:
+                    message_queue.put(("error", "Socket closed"))
+                    break
+                msg_type = struct.unpack('B', header[0:1])[0]
+                length = struct.unpack('>I', header[1:5])[0]
+                payload = b""
+                while len(payload) < length:
+                    chunk = sock.recv(min(131072, length - len(payload)))
+                    if not chunk: raise ConnectionError("Socket closed")
+                    payload += chunk
+                message_queue.put(("message", (msg_type, payload)))
+        except Exception as e:
+            message_queue.put(("error", str(e)))
+            break
+
+# ══════════════════════════════════════════════════════════════
+# TKINTER GUI
+# ══════════════════════════════════════════════════════════════
+class ReceiverApp:
+    def __init__(self, root, sock):
+        self.sock = sock
+        self.root = root
+        self.root.title("Full 3D AI Mapping Controller – PERSISTENT MAP (High-Quality Vis)")
+        self.root.geometry("900x840")
+        self.root.configure(bg="#2b2b2b")
+        self.custom_font = tkfont.Font(family="Consolas", size=11)
+        self.title_font = tkfont.Font(family="Arial", size=12, weight="bold")
+        tk.Label(root, text="Live Pose Stream (Lightweight)",
+                 font=self.title_font, bg="#2b2b2b", fg="white").pack(pady=(15, 5))
+        self.pose_label = tk.Label(
+            root, text="Waiting for data...", font=self.custom_font,
+            bg="#1e1e1e", fg="#00ff00", anchor="w", justify="left",
+            padx=10, pady=10, width=70, height=4)
+        self.pose_label.pack(padx=20, fill="x")
+        self.map_stats_label = tk.Label(
+            root,
+            text=f"Persistent map: {persistent_map.count()} objects | "
+                 f"Stored at: {PERSISTENT_MAP_PATH}",
+            bg="#2b2b2b", fg="#aaaaaa", font=("Consolas", 9))
+        self.map_stats_label.pack(pady=(4, 0))
+        btn_frame = tk.Frame(root, bg="#2b2b2b")
+        btn_frame.pack(pady=8)
+        self.btn = tk.Button(
+            btn_frame,
+            text="CAPTURE & ADD TO MAP (Q)",
+            font=("Arial", 12, "bold"),
+            bg="#d32f2f", fg="white",
+            command=self.request_capture, height=2, width=30)
+        self.btn.pack(side="left", padx=8)
+        self.clear_btn = tk.Button(
+            btn_frame,
+            text="CLEAR MAP",
+            font=("Arial", 11, "bold"),
+            bg="#5d4037", fg="white",
+            command=self.clear_map, height=2, width=14)
+        self.clear_btn.pack(side="left", padx=8)
+        self.status_label = tk.Label(
+            root, text="Status: Streaming Pose...",
+            bg="#2b2b2b", fg="gray")
+        self.status_label.pack()
+        self.log_text = scrolledtext.ScrolledText(
+            root, height=7, state='disabled',
+            bg="#1e1e1e", fg="white", font=("Consolas", 9))
+        self.log_text.pack(pady=(5, 10), padx=20, fill="x")
+        self.image_frame = tk.Frame(root, bg="#2b2b2b")
+        self.image_frame.pack(pady=10, fill="both", expand=True)
+        self.rgb_label = tk.Label(
+            self.image_frame, text="RGB + 2D YOLO Detections",
+            bg="#1e1e1e", fg="white", font=("Arial", 10, "bold"))
+        self.rgb_label.pack(side="left", padx=10)
+        self.depth_label = tk.Label(
+            self.image_frame, text="Depth Map (JET)",
+            bg="#1e1e1e", fg="white", font=("Arial", 10, "bold"))
+        self.depth_label.pack(side="right", padx=10)
+        self.root.bind('<q>', lambda e: self.request_capture())
+        self.root.bind('<Q>', lambda e: self.request_capture())
+        self._pose_first_received = False
+        self.capture_pending = False
+        self.capture_start_time = None
+        self.frame_counter = 0
+        self.message_queue = queue.Queue()
+        self.receiver = threading.Thread(
+            target=receiver_thread, args=(sock, self.message_queue), daemon=True)
+        self.receiver.start()
+        self.check_queue()
+        if persistent_map.count() > 0:
+            self.append_log(
+                f"[STARTUP] Loaded {persistent_map.count()} objects from persistent map.")
+        else:
+            self.append_log("[STARTUP] Starting with an empty map.")
+
+    def append_log(self, message):
+        self.log_text.config(state='normal')
+        self.log_text.insert(tk.END, f"{message}\n")
+        self.log_text.see(tk.END)
+        self.log_text.config(state='disabled')
+        self.root.update_idletasks()
+
+    def _update_map_stats(self):
+        self.map_stats_label.config(
+            text=f"Persistent map: {persistent_map.count()} objects | "
+                 f"Stored at: {PERSISTENT_MAP_PATH}")
+
+    def clear_map(self):
+        if not messagebox.askyesno("Clear Map", "This will permanently delete all accumulated map data.\nAre you sure?"):
+            return
+        persistent_map.clear()
+        with open(UNITY_JSON_PATH, 'w') as f:
+            json.dump({"detections": []}, f, indent=2)
+        self._update_map_stats()
+        self.append_log(f"[{time.strftime('%H:%M:%S')}] MAP CLEARED — all objects removed.")
+        self.status_label.config(text="Status: Map cleared.", fg="orange")
+
+    def request_capture(self):
+        if self.capture_pending or self.btn['state'] == 'disabled': return
+        self.capture_pending = True
+        self.capture_start_time = time.time()
+        self.status_label.config(text="Status: Requesting Capture...", fg="orange")
+        self.btn.config(state="disabled", bg="gray")
+        self.append_log(f"[{time.strftime('%H:%M:%S')}] CAPTURE REQUEST SENT (0x01)")
+        try:
+            self.sock.sendall(b'\x01')
+            self.append_log(" → 0x01 command successfully sent to Jetson")
+        except Exception as e:
+            self.append_log(f"ERROR sending 0x01: {e}")
+            self._reset_capture_state()
+
+    def _reset_capture_state(self):
+        self.capture_pending = False
+        self.capture_start_time = None
+        self.btn.config(state="normal", bg="#d32f2f")
+        self.status_label.config(text="Status: Streaming Pose...", fg="gray")
+        self.append_log(" → Button reset (capture cycle finished)")
+
+    def check_queue(self):
+        try:
+            while True:
+                msg_type, data = self.message_queue.get_nowait()
+                if msg_type == "message":
+                    m_type, payload = data
+                    self.handle_message(m_type, payload)
+                elif msg_type == "error":
+                    self.append_log(f"NETWORK ERROR: {data}")
+                    self.root.destroy()
+                    return
+        except queue.Empty:
+            pass
+        if (self.capture_pending and self.capture_start_time
+                and time.time() - self.capture_start_time > 30):
+            self.append_log("WARNING: 30-second timeout – forcing reset")
+            self._reset_capture_state()
+        self.root.after(10, self.check_queue)
+
+    # ── HIGH-QUALITY VISUALIZATION SAVING (exactly as requested) ──
+    def _save_capture_results(self, rgb_annotated, depth_m, frame_boxes, orient_results, pose_dict):
+        timestamp = time.strftime("%Y%m%d_%H%M%S")
+        capture_dir = CAPTURE_RESULTS_DIR / f"capture_{timestamp}"
+        capture_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. 2D YOLO
+        cv2.imwrite(str(capture_dir / "rgb_2d_yolo.jpg"), rgb_annotated)
+
+        # 2. Full-frame BEFORE / AFTER comparison
+        frame_dets_for_vis = []
+        for det in frame_boxes:
+            frame_dets_for_vis.append({
+                'yolo_bbox': det['yolo_bbox'],
+                'center_cam': np.array(det['center_cam']),
+                'dims': np.array(det['dimensions']),
+                'rot_before': np.array(det['rot_cam_raw']).reshape(3,3),
+                'rot_after': np.array(det['rot_cam']).reshape(3,3),
+                'score': det['score']
+            })
+        comp_vis = make_frame_comparison_vis(rgb_annotated, CAM_K, frame_dets_for_vis, self.frame_counter)
+        if comp_vis is not None:
+            cv2.imwrite(str(capture_dir / "frame_before_after.jpg"), comp_vis)
+
+        # 3. Per-object 3-panel visualizations
+        vis_dir = capture_dir / "per_detection"
+        vis_dir.mkdir(exist_ok=True)
+        for i, det in enumerate(frame_boxes):
+            vis_img = make_detection_vis(
+                rgb_bgr=rgb_annotated,
+                K=CAM_K,
+                yolo_bbox=det['yolo_bbox'],
+                center_cam=np.array(det['center_cam']),
+                dims=np.array(det['dimensions']),
+                rot_cam_before=np.array(det['rot_cam_raw']).reshape(3,3),
+                rot_cam_after=np.array(det['rot_cam']).reshape(3,3),
+                orient_vis_bgr=det.get('oa_vis'),
+                det_idx=i,
+                frame_idx=self.frame_counter,
+                azimuth_raw=det.get('az', 0),
+                azimuth_final=det.get('az', 0),
+                score=det['score']
+            )
+            cv2.imwrite(str(vis_dir / f"det_{i:02d}_3panel.jpg"), vis_img)
+
+        # 4. Depth jet
+        if depth_m is not None:
+            depth_norm = cv2.normalize(depth_m, None, 0, 255, cv2.NORM_MINMAX, cv2.CV_8U)
+            depth_jet = cv2.applyColorMap(depth_norm, cv2.COLORMAP_JET)
+            cv2.imwrite(str(capture_dir / "depth_jet.jpg"), depth_jet)
+
+        self.append_log(f"[{time.strftime('%H:%M:%S')}] HIGH-QUALITY VISUALIZATIONS saved to {capture_dir}")
+
+    def handle_message(self, msg_type, payload):
+        if msg_type == 0x00:
+            try:
+                pose = json.loads(payload.decode())
+                t = pose.get("t") or pose.get("translation_mm", [0,0,0])
+                q = pose.get("q") or pose.get("quaternion", [0,0,0,1])
+                frame = pose.get("frame", "?")
+                txt = (f"Translation (mm): [{t[0]:.1f}, {t[1]:.1f}, {t[2]:.1f}]\n"
+                       f"Quaternion (xyzw): [{q[0]:.4f}, {q[1]:.4f}, {q[2]:.4f}, {q[3]:.4f}]\n"
+                       f"Frame: {frame}")
+                self.pose_label.config(text=txt, fg="#00ff00")
+                if not self._pose_first_received:
+                    self.append_log(f"[{time.strftime('%H:%M:%S')}] Pose stream started")
+                    self._pose_first_received = True
+            except Exception as e:
+                self.append_log(f"Pose JSON Error: {e}")
+
+        elif msg_type == 0x02:
+            self.append_log(
+                f"[{time.strftime('%H:%M:%S')}] 0x02 RECEIVED – "
+                f"payload size = {len(payload):,} bytes")
+            self.status_label.config(text="Status: Receiving RGB-D...", fg="blue")
+            self.root.update()
+            try:
+                jpg_end = payload.find(b'\xff\xd9') + 2
+                png_end = payload.find(b'IEND', jpg_end) + 8
+                rgb_bytes = payload[:jpg_end]
+                depth_bytes = payload[jpg_end:png_end]
+                pose_bytes = payload[png_end:]
+                pose_dict = json.loads(pose_bytes.decode())
+                rgb = cv2.imdecode(np.frombuffer(rgb_bytes, np.uint8), cv2.IMREAD_COLOR)
+                dep_u16 = cv2.imdecode(np.frombuffer(depth_bytes, np.uint8), cv2.IMREAD_UNCHANGED)
+                depth_m = dep_u16.astype(np.float32) / 1000.0 if dep_u16 is not None else None
+                if rgb is None or depth_m is None:
+                    raise ValueError("Decode failed")
+
+                self.status_label.config(
+                    text="Status: RUNNING 3D AI (GPU)...", fg="purple")
+                self.root.update()
+                frame_boxes, annotated_rgb, orient_results = run_3d_detection(
+                    rgb, depth_m, pose_dict)
+
+                frame_boxes = merge_overlapping_boxes(frame_boxes, iou_threshold=0.7)
+                self.append_log(
+                    f" → Per-frame deduplicated: {len(frame_boxes)} boxes")
+
+                newly_added = 0
+                if frame_boxes:
+                    newly_added = persistent_map.merge_new_detections(frame_boxes)
+                    merged_count = len(frame_boxes) - newly_added
+                    self.append_log(
+                        f" → Map update: +{newly_added} new | "
+                        f"{merged_count} merged | Total: {persistent_map.count()}")
+
+                persistent_map.save()
+
+                all_boxes = persistent_map.get_boxes()
+                floor_up = np.array([0., 1., 0.])
+                all_boxes_snapped = snap_to_floor(all_boxes, floor_up)
+                write_unity_json(all_boxes_snapped)
+
+                # ── HIGH-QUALITY VISUALIZATION SAVING
+                self.frame_counter += 1
+                self._save_capture_results(
+                    rgb_annotated=annotated_rgb,
+                    depth_m=depth_m,
+                    frame_boxes=frame_boxes,
+                    orient_results=orient_results,
+                    pose_dict=pose_dict
+                )
+
+                self._update_map_stats()
+                self.append_log(
+                    f"SUCCESS! Persistent map saved — "
+                    f"{persistent_map.count()} total objects in map.")
+                self.status_label.config(
+                    text=f"Status: Map updated ({persistent_map.count()} objects)",
+                    fg="#00ff00")
+                self._display_images_in_gui(annotated_rgb, depth_m)
+            except Exception as e:
+                self.append_log(f"AI PROCESSING ERROR: {e}")
+                self.status_label.config(text="Status: Failed!", fg="red")
+            finally:
+                self._reset_capture_state()
+
+    def _display_images_in_gui(self, rgb_bgr_annotated, depth_m):
+        rgb_rgb = cv2.cvtColor(rgb_bgr_annotated, cv2.COLOR_BGR2RGB)
+        rgb_pil = Image.fromarray(rgb_rgb).resize((400, 225))
+        self.rgb_tk = ImageTk.PhotoImage(rgb_pil)
+        self.rgb_label.config(image=self.rgb_tk)
+        depth_norm = cv2.normalize(depth_m, None, 0, 255, cv2.NORM_MINMAX, cv2.CV_8U)
+        depth_jet = cv2.applyColorMap(depth_norm, cv2.COLORMAP_JET)
+        depth_pil = Image.fromarray(depth_jet).resize((400, 225))
+        self.depth_tk = ImageTk.PhotoImage(depth_pil)
+        self.depth_label.config(image=self.depth_tk)
+
+# ══════════════════════════════════════════════════════════════
+# MODEL LOADING & MAIN
+# ══════════════════════════════════════════════════════════════
+def load_ai_models():
+    global yolo_model, sam_model, cfg, OA_MODEL
+    print("Loading AI Models (this takes a minute)...")
+    print("1. Loading YOLO...")
+    yolo_model = YOLO(YOLO_WEIGHTS)
+    print("2. Loading DetAny3D...")
+    with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
+        cfg = Box(yaml.load(f.read(), Loader=yaml.FullLoader))
+    sam_model = WrapModel(cfg)
+    ckpt = torch.load(DETANY_CKPT or cfg.resume, map_location='cuda:0')
+    state = sam_model.state_dict()
+    for k in state:
+        if k in ckpt['state_dict'] and ckpt['state_dict'][k].shape == state[k].shape:
+            state[k] = ckpt['state_dict'][k]
+    sam_model.load_state_dict(state)
+    sam_model.to('cuda:0'); sam_model.setup(); sam_model.eval()
+    torch.cuda.empty_cache()
+    print("3. Loading OrientAnything V2...")
+    oa_ckpt = hf_hub_download(
+        repo_id="Viglong/OriAnyV2_ckpt",
+        filename="demo_ckpts/rotmod_realrotaug_best.pt",
+        repo_type="model", cache_dir='./')
+    dtype = (torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8
+             else torch.float16)
+    OA_MODEL = VGGT_OriAny_Ref(out_dim=900, dtype=dtype, nopretrain=True)
+    OA_MODEL.load_state_dict(torch.load(oa_ckpt, map_location='cpu'))
+    OA_MODEL = OA_MODEL.to(OA_DEVICE); OA_MODEL.eval()
+    torch.cuda.empty_cache()
+    print("All AI Models Loaded Successfully!\n")
+
+def main():
+    global persistent_map
+    persistent_map = PersistentMap(PERSISTENT_MAP_PATH)
+    load_ai_models()
+    print(f"Connecting to {JETSON_IP}:{PORT}...")
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.connect((JETSON_IP, PORT))
+    except Exception as e:
+        print(f"CRITICAL: Could not connect to Jetson: {e}")
+        sys.exit(1)
+    print("Connected! Starting GUI...")
+    root = tk.Tk()
+    root.withdraw()
+    app = ReceiverApp(root, sock)
+    root.deiconify()
+    root.lift()
+    root.focus_force()
+    root.attributes('-topmost', True)
+    root.after(100, lambda: root.attributes('-topmost', False))
+    def on_close():
+        persistent_map.save()
+        sock.close()
+        root.destroy()
+        sys.exit(0)
+    root.protocol("WM_DELETE_WINDOW", on_close)
+    root.mainloop()
+
+if __name__ == "__main__":
+    torch.set_grad_enabled(False)
+    main()
